@@ -25,6 +25,7 @@ var ErrInvalidCashAddr = errors.New("invalid CashAddr")
 // https://electrumx.readthedocs.io/en/latest/protocol-basics.html#script-hashes
 //
 // It accepts legacy addresses and mainnet CashAddr addresses, with or without the "bitcoincash:" prefix.
+// Bitcoin segwit addresses (bc1...) are rejected, because they do not exist on Bitcoin Cash.
 // A token-aware CashAddr (z... or r...) has the same script hash as its plain form (q... or p...).
 func AddressToElectrumScriptHash(addressStr string) (string, error) {
 	script, err := addressToScript(addressStr)
@@ -45,6 +46,11 @@ func AddressToElectrumScriptHash(addressStr string) (string, error) {
 func addressToScript(addressStr string) ([]byte, error) {
 	address, legacyErr := btcutil.DecodeAddress(addressStr, &chaincfg.MainNetParams)
 	if legacyErr == nil {
+		switch address.(type) {
+		case *btcutil.AddressPubKeyHash, *btcutil.AddressScriptHash, *btcutil.AddressPubKey:
+		default: // bc1...
+			return nil, fmt.Errorf("%w: segwit addresses do not exist on Bitcoin Cash", ErrInvalidCashAddr)
+		}
 		return txscript.PayToAddrScript(address)
 	}
 	script, err := cashAddrToScript(addressStr)

@@ -93,6 +93,37 @@ func TestIntegrationNegotiatesCashTokenProtocol(t *testing.T) {
 	assert.NoError(t, err, "get_balance with token_filter should be accepted")
 }
 
+// TestIntegrationListUnspentBatch checks that a batch returns the same UTXOs as single calls.
+func TestIntegrationListUnspentBatch(t *testing.T) {
+	client := dialTestClient(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	scripthashes := []string{strings.Repeat("a", 64), strings.Repeat("b", 64)}
+	for _, address := range []string{
+		"bitcoincash:qqlrzp23w08434twmvr4fxw672whkjy0py26r63g3d",
+		"bitcoincash:qpm2qsznhks23z7629mms6s4cwef74vcwvy22gdx6a",
+	} {
+		sh, err := AddressToElectrumScriptHash(address)
+		require.NoError(t, err)
+		scripthashes = append(scripthashes, sh)
+	}
+
+	want := []*ListUnspentResult{}
+	for _, sh := range scripthashes {
+		utxos, err := client.ListUnspent(ctx, sh)
+		require.NoError(t, err)
+		for _, u := range utxos {
+			u.Scripthash = sh
+			want = append(want, u)
+		}
+	}
+	got, err := client.ListUnspentBatch(ctx, scripthashes)
+	require.NoError(t, err)
+	assert.Equal(t, want, got)
+	t.Logf("%d UTXOs", len(got))
+}
+
 // TestIntegrationTokenDataOnRealUTXO parses real token_data from a known token-holding
 // scripthash. It only runs when ELECTRUM_TEST_TOKEN_SCRIPTHASH is set.
 func TestIntegrationTokenDataOnRealUTXO(t *testing.T) {

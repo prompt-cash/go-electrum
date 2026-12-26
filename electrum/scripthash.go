@@ -2,6 +2,7 @@ package electrum
 
 import (
 	"context"
+	"encoding/json"
 	"strconv"
 )
 
@@ -134,6 +135,9 @@ type ListUnspentResult struct {
 	Hash      string     `json:"tx_hash"`
 	Value     uint64     `json:"value"`
 	TokenData *TokenData `json:"token_data,omitempty"` // present only for CashToken UTXOs (protocol >= 1.5.0)
+
+	// Scripthash is the scripthash holding this UTXO. Only ListUnspentBatch() sets it.
+	Scripthash string `json:"scripthash,omitempty"`
 }
 
 // ListUnspent returns an ordered list of UTXOs for a scripthash. The optional tokenFilter selects
@@ -152,24 +156,34 @@ func (s *Client) ListUnspent(ctx context.Context, scripthash string, tokenFilter
 	return resp.Result, err
 }
 
-// ListUnspentBatch returns an ordered list of UTXOs for a scripthash.
+// ListUnspentBatch does the same as ListUnspent for many scripthashes in a single message. The
+// UTXOs are in the order of the scripthashes passed in, and the Scripthash field of each tells
+// which one it belongs to. If the call fails for any scripthash, only an error is returned.
 func (s *Client) ListUnspentBatch(ctx context.Context, scripthash []string, tokenFilter ...TokenFilter) ([]*ListUnspentResult, error) {
-	var resp []ListUnspentResp
-
-	// TODO must be sent as object, we need requestBatch() https://github.com/cculianu/Fulcrum/issues/99
-	// TODO still not supported? res [{"id":3,"jsonrpc":"2.0","result":[]},{"id":2,"jsonrpc":"2.0","result":[]},{"id":4,"jsonrpc":"2.0","result":[]}]
 	filter := string(resolveTokenFilter(tokenFilter))
-	method := make([]string, len(scripthash))
 	params := make([][]interface{}, len(scripthash))
 	for i, v := range scripthash {
-		method[i] = "blockchain.scripthash.listunspent"
 		params[i] = []interface{}{v, filter}
 	}
-	err := s.requestBatch(ctx, method, params, &resp)
+
+	replies, err := s.requestBatch(ctx, "blockchain.scripthash.listunspent", params)
 	if err != nil {
 		return nil, err
 	}
 
-	//return resp.Result, err
-	return nil, nil // TODO
+	utxos := []*ListUnspentResult{}
+	for i, reply := range replies {
+		var resp ListUnspentResp
+		if err := json.Unmarshal(reply, &resp); err != nil {
+			return nil, err
+		}
+		for _, utxo := range resp.Result {
+			if utxo == nil {
+				continue
+			}
+			utxo.Scripthash = scripthash[i]
+			utxos = append(utxos, utxo)
+		}
+	}
+	return utxos, nil
 }

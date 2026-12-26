@@ -1,6 +1,7 @@
 package electrum
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/json"
@@ -44,6 +45,9 @@ var (
 	// ErrNotImplemented throws an error if this RPC call has not been implemented yet.
 	ErrNotImplemented = errors.New("RPC call is not implemented")
 
+	// ErrMessageTooLarge is reported on Client.Error if the server sent more than MaxMessageSize bytes in one message.
+	ErrMessageTooLarge = errors.New("server message is too large")
+
 	// ErrDeprecated throws an error if this RPC call is deprecated.
 	ErrDeprecated = errors.New("RPC call has been deprecated")
 )
@@ -61,17 +65,29 @@ type container struct {
 	err     error
 }
 
+// replyHandler receives the reply to one request or batch.
+type replyHandler struct {
+	reply chan *container // buffered: listen() sends exactly one reply and never blocks
+	batch bool
+
+	// onReply, if set, handles a successful reply in the listen() goroutine, before any later
+	// message is processed. It must not block.
+	onReply func(content []byte) error
+}
+
 // Client stores information about the remote server.
 type Client struct {
-	transport   Transport
-	transportMu sync.Mutex //Ekliptor> Transport mutex
+	transport Transport
+	outgoing  chan []byte // messages for writeLoop()
 
-	handlers     map[uint64]chan *container
-	handlersLock sync.RWMutex
+	handlers     map[uint64]*replyHandler
+	handlersLock sync.Mutex
 
-	pushHandlers     map[string][]chan *container
+	pushHandlers     map[string][]func(content []byte)
 	pushHandlersLock sync.RWMutex
 
+	// Error receives the reason when the connection fails. It is buffered, so the reason can
+	// still be read after the client has shut down. Nothing is sent after a call to Shutdown().
 	Error chan error
 	quit  chan struct{}
 	once  sync.Once //Ekliptor> fix channel close panic
@@ -118,26 +134,7 @@ func NewClientTCP(ctx context.Context, addr string) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-
-	c := &Client{
-		handlers:     make(map[uint64]chan *container),
-		pushHandlers: make(map[string][]chan *container),
-
-		Error: make(chan error),
-		quit:  make(chan struct{}),
-	}
-
-	c.transport = transport
-	go c.listen()
-
-	// Negotiate the protocol version immediately, so token-aware calls work and every
-	// reconnect (which recreates the client via this constructor) renegotiates.
-	if err := c.negotiateProtocol(ctx); err != nil {
-		c.Shutdown()
-		return nil, err
-	}
-
-	return c, nil
+	return newClient(ctx, transport)
 }
 
 // NewClientSSL initialize a new client for remote server and connects to the remote server using SSL
@@ -146,118 +143,205 @@ func NewClientSSL(ctx context.Context, addr string, config *tls.Config) (*Client
 	if err != nil {
 		return nil, err
 	}
+	return newClient(ctx, transport)
+}
 
+func newClient(ctx context.Context, transport Transport) (*Client, error) {
 	c := &Client{
-		handlers:     make(map[uint64]chan *container),
-		pushHandlers: make(map[string][]chan *container),
+		transport: transport,
+		outgoing:  make(chan []byte),
 
-		Error: make(chan error),
+		handlers:     make(map[uint64]*replyHandler),
+		pushHandlers: make(map[string][]func(content []byte)),
+
+		Error: make(chan error, 1),
 		quit:  make(chan struct{}),
 	}
-
-	c.transport = transport
 	go c.listen()
+	go c.writeLoop()
 
 	// Negotiate the protocol version immediately, so token-aware calls work and every
 	// reconnect (which recreates the client via this constructor) renegotiates.
 	if err := c.negotiateProtocol(ctx); err != nil {
 		c.Shutdown()
+		select {
+		case cause := <-c.Error:
+			err = fmt.Errorf("%w: %w", err, cause)
+		default:
+		}
 		return nil, err
 	}
 
 	return c, nil
 }
 
-type apiErr struct {
+// RPCError is an error reported by the server in reply to a request. Use errors.As to inspect it.
+type RPCError struct {
 	Code    int    `json:"code"`
 	Message string `json:"message"`
 }
 
-func (e *apiErr) Error() string {
+func (e *RPCError) Error() string {
 	return fmt.Sprintf("errNo: %d, errMsg: %s", e.Code, e.Message)
 }
 
 type response struct {
-	ID     uint64 `json:"id"`
-	Method string `json:"method"`
-	Error  string `json:"error"`
+	ID     uint64          `json:"id"`
+	Method string          `json:"method"`
+	Error  json.RawMessage `json:"error"`
 }
 
+// rpcError returns the error in the response, or nil if there is none. The JSON-RPC 2.0 form is
+// an object with a code and a message, but some servers send a plain string.
+func (r *response) rpcError() error {
+	if len(r.Error) == 0 || string(r.Error) == "null" || string(r.Error) == `""` {
+		return nil
+	}
+	rpcErr := &RPCError{}
+	if json.Unmarshal(r.Error, rpcErr) == nil {
+		return rpcErr
+	}
+	var message string
+	if json.Unmarshal(r.Error, &message) != nil {
+		message = string(r.Error)
+	}
+	return &RPCError{Message: message}
+}
+
+// listen handles everything the server sends. It must never block on a caller or a subscriber.
 func (s *Client) listen() {
 	for {
-		if s.IsShutdown() {
-			break
-		}
-		//Ekliptor> Transport mutex: capture the transport under the lock and use the local below,
-		// so the select does not read s.transport concurrently with Shutdown() setting it to nil
-		// (data race + nil-deref crash).
-		s.transportMu.Lock()
-		transport := s.transport
-		s.transportMu.Unlock()
-		if transport == nil {
-			break
-		}
 		select {
 		case <-s.quit:
 			return
-		case err := <-transport.Errors():
-			//Ekliptor> nobody may be reading s.Error: don't block forever (goroutine + socket leak),
-			// shut down so pending and future requests fail fast with ErrServerShutdown
-			select {
-			case s.Error <- err:
-			default:
-			}
-			s.Shutdown()
+		case err := <-s.transport.Errors():
+			s.fail(err)
 			return
-			//Ekliptor< nobody may be reading s.Error
-		case bytes := <-transport.Responses():
-			result := &container{
-				content: bytes,
-			}
+		case content := <-s.transport.Responses():
+			s.dispatch(content)
+		}
+	}
+}
 
-			msg := &response{}
-			err := json.Unmarshal(bytes, msg)
-			if err != nil {
-				if DebugMode {
-					log.Printf("Unmarshal received message failed: %v", err)
-				}
-				result.err = fmt.Errorf("unmarshal received message failed: %v - response: %s", err, string(bytes))
-			} else if msg.Error != "" {
-				result.err = errors.New(msg.Error)
-			}
-
-			if len(msg.Method) > 0 {
-				s.pushHandlersLock.RLock()
-				handlers := s.pushHandlers[msg.Method]
-				s.pushHandlersLock.RUnlock()
-
-				for _, handler := range handlers {
-					select {
-					case handler <- result:
-					default:
-					}
-				}
-			}
-
-			s.handlersLock.RLock()
-			c, ok := s.handlers[msg.ID]
-			s.handlersLock.RUnlock()
-
-			if ok {
-				// TODO: very rare case. fix this memory leak, when nobody will read channel (in case of error)
-				c <- result
+// writeLoop is the only sender, so a server that stops reading cannot block callers or Shutdown().
+func (s *Client) writeLoop() {
+	for {
+		select {
+		case <-s.quit:
+			return
+		case message := <-s.outgoing:
+			if err := s.transport.SendMessage(message); err != nil {
+				s.fail(err)
+				return
 			}
 		}
 	}
 }
 
-func (s *Client) listenPush(method string) <-chan *container {
-	c := make(chan *container, 1)
-	s.pushHandlersLock.Lock()
-	s.pushHandlers[method] = append(s.pushHandlers[method], c)
-	s.pushHandlersLock.Unlock()
+// fail shuts the client down because of a connection error.
+func (s *Client) fail(err error) {
+	if !s.IsShutdown() {
+		select {
+		case s.Error <- err:
+		default: // an earlier error has not been read yet
+		}
+	}
+	s.Shutdown()
+}
 
-	return c
+func (s *Client) dispatch(content []byte) {
+	if trimmed := bytes.TrimLeft(content, " \t\r\n"); len(trimmed) > 0 && trimmed[0] == '[' {
+		s.dispatchBatch(content)
+		return
+	}
+
+	msg := &response{}
+	err := json.Unmarshal(content, msg)
+	if err != nil {
+		if DebugMode {
+			log.Printf("Unmarshal received message failed: %v", err)
+		}
+		err = fmt.Errorf("unmarshal received message failed: %w - response: %s", err, content)
+	} else {
+		err = msg.rpcError()
+	}
+
+	if msg.Method != "" {
+		if err != nil {
+			return
+		}
+		s.pushHandlersLock.RLock()
+		handlers := s.pushHandlers[msg.Method]
+		s.pushHandlersLock.RUnlock()
+		for _, handler := range handlers {
+			handler(content)
+		}
+		return
+	}
+
+	h := s.claimHandler(msg.ID)
+	if h == nil && msg.ID == 0 && err != nil {
+		// A server that rejects a whole batch replies with a single error without an ID.
+		h = s.claimOnlyBatch()
+	}
+	if h == nil {
+		return // nobody is waiting (anymore), e.g. the request timed out
+	}
+	if err == nil && h.onReply != nil {
+		err = h.onReply(content)
+	}
+	h.reply <- &container{content: content, err: err}
+}
+
+func (s *Client) dispatchBatch(content []byte) {
+	var msgs []response
+	if err := json.Unmarshal(content, &msgs); err != nil && DebugMode {
+		log.Printf("Unmarshal received batch failed: %v", err)
+	}
+	// The batch is registered under one of its IDs and the replies can be in any order.
+	for _, msg := range msgs {
+		if h := s.claimHandler(msg.ID); h != nil {
+			h.reply <- &container{content: content}
+			return
+		}
+	}
+}
+
+// claimHandler removes and returns the handler for a request ID, or nil if there is none.
+// Whoever claims a handler must send it exactly one reply.
+func (s *Client) claimHandler(id uint64) *replyHandler {
+	s.handlersLock.Lock()
+	defer s.handlersLock.Unlock()
+	h := s.handlers[id]
+	delete(s.handlers, id)
+	return h
+}
+
+// claimOnlyBatch claims the pending batch if there is exactly one.
+func (s *Client) claimOnlyBatch() *replyHandler {
+	s.handlersLock.Lock()
+	defer s.handlersLock.Unlock()
+	var found *replyHandler
+	var foundID uint64
+	for id, h := range s.handlers {
+		if !h.batch {
+			continue
+		}
+		if found != nil {
+			return nil
+		}
+		found, foundID = h, id
+	}
+	delete(s.handlers, foundID)
+	return found
+}
+
+// handlePush registers a handler for the notifications of a method. It runs in the listen()
+// goroutine, so it must not block.
+func (s *Client) handlePush(method string, handler func(content []byte)) {
+	s.pushHandlersLock.Lock()
+	defer s.pushHandlersLock.Unlock()
+	s.pushHandlers[method] = append(s.pushHandlers[method], handler)
 }
 
 type request struct {
@@ -267,183 +351,129 @@ type request struct {
 }
 
 func (s *Client) request(ctx context.Context, method string, params []interface{}, v interface{}) error {
-	select {
-	case <-s.quit:
-		return ErrServerShutdown
-	default:
+	content, err := s.call(ctx, method, params, nil)
+	if err != nil {
+		return err
 	}
+	if v != nil {
+		return json.Unmarshal(content, v)
+	}
+	return nil
+}
 
+// call sends a request and returns the raw reply. See replyHandler for onReply. If call returns
+// an error, onReply has not run or has returned that error.
+func (s *Client) call(ctx context.Context, method string, params []interface{}, onReply func([]byte) error) ([]byte, error) {
 	msg := request{
 		ID:     atomic.AddUint64(&s.nextID, 1),
 		Method: method,
 		Params: params,
 	}
-
-	bytes, err := json.Marshal(msg)
-	if err != nil {
-		return err
-	}
-
-	bytes = append(bytes, nl)
-
-	//Ekliptor> Transport mutex
-	s.transportMu.Lock()
-	if s.transport != nil {
-		err = s.transport.SendMessage(bytes)
-	} else {
-		err = ErrServerShutdown
-	}
-	s.transportMu.Unlock()
-	//Ekliptor< Transport mutex
-	if err != nil {
-		s.Shutdown()
-		return err
-	}
-
-	c := make(chan *container, 1)
-
-	s.handlersLock.Lock()
-	//Ekliptor> fix nil map cash on shutdown (reconnect)
-	if s.IsShutdown() || s.handlers == nil {
-		s.handlersLock.Unlock()
-		return ErrServerShutdown
-	}
-	//Ekliptor< fix nil map cash on shutdown (reconnect)
-	s.handlers[msg.ID] = c
-	s.handlersLock.Unlock()
-
-	defer func() {
-		s.handlersLock.Lock()
-		delete(s.handlers, msg.ID)
-		s.handlersLock.Unlock()
-	}()
-
-	var resp *container
-	select {
-	case resp = <-c:
-	case <-ctx.Done():
-		return ErrTimeout
-	}
-
-	if resp.err != nil {
-		return resp.err
-	}
-
-	if v != nil {
-		err = json.Unmarshal(resp.content, v)
-		if err != nil {
-			return err
-		}
-	}
-
-	return nil
+	return s.roundTrip(ctx, msg.ID, msg, &replyHandler{onReply: onReply})
 }
 
-func (s *Client) requestBatch(ctx context.Context, method []string, params [][]interface{}, v interface{}) error {
-	select {
-	case <-s.quit:
-		return ErrServerShutdown
-	default:
+// requestBatch calls method once per entry of params in a single message. It returns the raw
+// replies in the order of params, or an error if any of the calls failed.
+func (s *Client) requestBatch(ctx context.Context, method string, params [][]interface{}) ([]json.RawMessage, error) {
+	if len(params) == 0 {
+		return nil, errors.New("batch can not be empty")
 	}
 
-	if len(method) == 0 {
-		return errors.New("method can not be empty")
-	} else if len(method) != len(params) {
-		return errors.New("method and params must have the same length")
-	}
-
-	msg := make([]request, len(method))
-	for i := range method {
-		msg[i] = request{
+	msgs := make([]request, len(params))
+	for i := range params {
+		msgs[i] = request{
 			ID:     atomic.AddUint64(&s.nextID, 1),
-			Method: method[i],
+			Method: method,
 			Params: params[i],
 		}
 	}
 
-	bytes, err := json.Marshal(msg)
+	content, err := s.roundTrip(ctx, msgs[0].ID, msgs, &replyHandler{batch: true})
 	if err != nil {
-		return err
+		return nil, err
 	}
 
-	bytes = append(bytes, nl)
-
-	//Ekliptor> Transport mutex
-	s.transportMu.Lock()
-	if s.transport != nil {
-		err = s.transport.SendMessage(bytes)
-	} else {
-		err = ErrServerShutdown
+	var raw []json.RawMessage
+	if err := json.Unmarshal(content, &raw); err != nil {
+		return nil, err
 	}
-	s.transportMu.Unlock()
-	//Ekliptor< Transport mutex
+	byID := make(map[uint64]json.RawMessage, len(raw))
+	for _, reply := range raw {
+		var msg response
+		if err := json.Unmarshal(reply, &msg); err != nil {
+			return nil, err
+		}
+		if err := msg.rpcError(); err != nil {
+			return nil, fmt.Errorf("batch request failed: %w", err)
+		}
+		byID[msg.ID] = reply
+	}
+
+	replies := make([]json.RawMessage, len(msgs))
+	for i, msg := range msgs {
+		reply, ok := byID[msg.ID]
+		if !ok {
+			return nil, fmt.Errorf("no reply to batch request %d of %d", i+1, len(msgs))
+		}
+		replies[i] = reply
+	}
+	return replies, nil
+}
+
+// roundTrip sends payload and waits for the reply to the request ID.
+func (s *Client) roundTrip(ctx context.Context, id uint64, payload interface{}, h *replyHandler) ([]byte, error) {
+	message, err := json.Marshal(payload)
 	if err != nil {
-		s.Shutdown()
-		return err
+		return nil, err
+	}
+	message = append(message, nl)
+
+	if s.IsShutdown() {
+		return nil, ErrServerShutdown
+	}
+	if ctx.Err() != nil {
+		return nil, ErrTimeout
 	}
 
-	c := make(chan *container, 1)
-
+	// Register before sending: the reply can arrive before the send returns.
+	h.reply = make(chan *container, 1)
 	s.handlersLock.Lock()
-	//Ekliptor> fix nil map cash on shutdown (reconnect)
-	if s.IsShutdown() || s.handlers == nil {
-		s.handlersLock.Unlock()
-		return ErrServerShutdown
-	}
-	//Ekliptor< fix nil map cash on shutdown (reconnect)
-	s.handlers[msg[0].ID] = c // use the 1st msg to receive the stream and for mutex
+	s.handlers[id] = h
 	s.handlersLock.Unlock()
-
-	defer func() {
-		s.handlersLock.Lock()
-		delete(s.handlers, msg[0].ID)
-		s.handlersLock.Unlock()
-	}()
 
 	var resp *container
 	select {
-	case resp = <-c:
-	case <-ctx.Done():
-		return ErrTimeout
-	}
-
-	if resp.err != nil {
-		return resp.err
-	}
-
-	if v != nil {
-		err = json.Unmarshal(resp.content, v)
-		if err != nil {
-			return err
+	case s.outgoing <- message:
+		select {
+		case resp = <-h.reply:
+		case <-ctx.Done():
+			err = ErrTimeout
+		case <-s.quit:
+			err = ErrServerShutdown
 		}
+	case <-ctx.Done():
+		err = ErrTimeout
+	case <-s.quit:
+		err = ErrServerShutdown
 	}
 
-	return nil
+	if resp == nil {
+		if s.claimHandler(id) != nil {
+			return nil, err
+		}
+		// listen() claimed the handler first, so the reply is here or about to be.
+		resp = <-h.reply
+	}
+	return resp.content, resp.err
 }
 
+// Shutdown closes the connection. Pending requests return ErrServerShutdown and all subscription
+// channels are closed. It is safe to call more than once.
 func (s *Client) Shutdown() {
-	if !s.IsShutdown() {
-		//Ekliptor> fix channel close panic
-		//val, ok := <-s.quit; if ok {
-		s.once.Do(func() { close(s.quit) })
-		//Ekliptor< fix channel close panic
-	}
-	//Ekliptor> Transport mutex
-	s.transportMu.Lock()
-	if s.transport != nil {
+	s.once.Do(func() {
+		close(s.quit)
 		_ = s.transport.Close()
-	}
-	s.transport = nil
-	s.transportMu.Unlock()
-	//Ekliptor< Transport mutex
-	//Ekliptor> lock handler maps: listen() may shut down while a request still deletes its handler
-	s.handlersLock.Lock()
-	s.handlers = nil
-	s.handlersLock.Unlock()
-	s.pushHandlersLock.Lock()
-	s.pushHandlers = nil
-	s.pushHandlersLock.Unlock()
-	//Ekliptor< lock handler maps
+	})
 }
 
 func (s *Client) IsShutdown() bool {

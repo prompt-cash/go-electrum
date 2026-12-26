@@ -35,7 +35,6 @@ func TestListenTransportError(t *testing.T) {
 		if err := json.Unmarshal(line, &req); err != nil {
 			return
 		}
-		time.Sleep(50 * time.Millisecond) // request() registers its handler after sending
 		fmt.Fprintf(conn, `{"jsonrpc":"2.0","id":%d,"result":["test-server","%s"]}`+"\n", req.ID, ProtocolVersion)
 	}()
 

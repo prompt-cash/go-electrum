@@ -102,6 +102,10 @@ func TestAddressToElectrumScriptHashInvalid(t *testing.T) {
 		address string
 	}{
 		{"empty", ""},
+		// Valid Bitcoin addresses that do not exist on Bitcoin Cash.
+		{"segwit P2WPKH", "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4"},
+		{"segwit P2WSH", "bc1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3qccfmv3"},
+		{"taproot", "bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqzk5jj0"},
 		{"prefix only", "bitcoincash:"},
 		{"shorter than its checksum", "bitcoincash:qpm2qsz"},
 		{"one wrong character", "bitcoincash:qpm2qsznhks23z7629mms6s4cwef74vcwvy22gdx6q"},

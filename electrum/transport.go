@@ -6,14 +6,28 @@ import (
 	"crypto/tls"
 	"log"
 	"net"
+	"sync"
 	"time"
 )
+
+// defaultWriteTimeout bounds how long sending one message may take before the connection is given up.
+const defaultWriteTimeout = 30 * time.Second
+
+// MaxMessageSize is the largest message in bytes accepted from a server; a larger one ends the
+// connection with ErrMessageTooLarge. Set it before connecting.
+var MaxMessageSize = 64 << 20
 
 // TCPTransport store information about the TCP transport.
 type TCPTransport struct {
 	conn      net.Conn
 	responses chan []byte
 	errors    chan error
+
+	closed    chan struct{}
+	closeOnce sync.Once
+
+	writeTimeout   time.Duration
+	maxMessageSize int
 }
 
 // NewTCPTransport opens a new TCP connection to the remote server.
@@ -25,15 +39,7 @@ func NewTCPTransport(ctx context.Context, addr string) (*TCPTransport, error) {
 		return nil, err
 	}
 
-	tcp := &TCPTransport{
-		conn:      conn,
-		responses: make(chan []byte),
-		errors:    make(chan error, 1), //Ekliptor> buffered: listen() sends at most 1 error, never block if the client stopped reading
-	}
-
-	go tcp.listen()
-
-	return tcp, nil
+	return newTransport(conn), nil
 }
 
 // NewSSLTransport opens a new SSL connection to the remote server.
@@ -47,32 +53,60 @@ func NewSSLTransport(ctx context.Context, addr string, config *tls.Config) (*TCP
 		return nil, err
 	}
 
-	tcp := &TCPTransport{
+	return newTransport(conn), nil
+}
+
+func newTransport(conn net.Conn) *TCPTransport {
+	t := &TCPTransport{
 		conn:      conn,
 		responses: make(chan []byte),
 		errors:    make(chan error, 1), //Ekliptor> buffered: listen() sends at most 1 error, never block if the client stopped reading
+		closed:    make(chan struct{}),
+
+		writeTimeout:   defaultWriteTimeout,
+		maxMessageSize: MaxMessageSize,
 	}
-
-	go tcp.listen()
-
-	return tcp, nil
+	go t.listen()
+	return t
 }
 
 func (t *TCPTransport) listen() {
-	defer t.conn.Close()
+	defer t.Close()
 	reader := bufio.NewReader(t.conn)
 
 	for {
-		line, err := reader.ReadBytes(nl)
+		line, err := readLine(reader, t.maxMessageSize)
 		if err != nil {
 			t.errors <- err
-			break
+			return
 		}
 		if DebugMode {
 			log.Printf("%s [debug] %s -> %s", time.Now().Format("2006-01-02 15:04:05"), t.conn.RemoteAddr(), line)
 		}
 
-		t.responses <- line
+		select {
+		case t.responses <- line:
+		case <-t.closed:
+			return
+		}
+	}
+}
+
+// readLine reads up to and including the next newline, but no more than about max bytes.
+func readLine(reader *bufio.Reader, max int) ([]byte, error) {
+	var line []byte
+	for {
+		part, err := reader.ReadSlice(nl)
+		if len(line)+len(part) > max {
+			return nil, ErrMessageTooLarge
+		}
+		line = append(line, part...)
+		if err == nil {
+			return line, nil
+		}
+		if err != bufio.ErrBufferFull {
+			return nil, err
+		}
 	}
 }
 
@@ -82,6 +116,9 @@ func (t *TCPTransport) SendMessage(body []byte) error {
 		log.Printf("%s [debug] %s <- %s", time.Now().Format("2006-01-02 15:04:05"), t.conn.RemoteAddr(), body)
 	}
 
+	if err := t.conn.SetWriteDeadline(time.Now().Add(t.writeTimeout)); err != nil {
+		return err
+	}
 	_, err := t.conn.Write(body)
 	return err
 }
@@ -96,6 +133,12 @@ func (t *TCPTransport) Errors() <-chan error {
 	return t.errors
 }
 
+// Close closes the connection. It is safe to call more than once.
 func (t *TCPTransport) Close() error {
-	return t.conn.Close()
+	var err error
+	t.closeOnce.Do(func() {
+		close(t.closed)
+		err = t.conn.Close()
+	})
+	return err
 }

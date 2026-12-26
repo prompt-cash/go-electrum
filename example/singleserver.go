@@ -8,29 +8,56 @@ import (
 	"github.com/prompt-cash/go-electrum/electrum"
 )
 
+const (
+	server  = "bch.imaginary.cash:50002"
+	address = "bitcoincash:qpm2qsznhks23z7629mms6s4cwef74vcwvy22gdx6a"
+
+	requestTimeout = 30 * time.Second
+)
+
+// Watches an address until the connection is lost.
 func main() {
-	client, err := electrum.NewClientTCP(context.Background(), "bch.imaginary.cash:50001")
+	ctx, cancel := context.WithTimeout(context.Background(), requestTimeout)
+	defer cancel()
 
+	client, err := electrum.NewClientSSL(ctx, server, nil)
 	if err != nil {
 		log.Fatal(err)
 	}
+	defer client.Shutdown()
+	log.Printf("Connected to %s [Protocol %s]", client.ServerSoftwareVersion(), client.NegotiatedProtocolVersion())
 
-	// NewClientTCP already negotiated the protocol version on connect (server.version); the
-	// result is available via the accessors below. Calling ServerVersion again is harmless.
-	log.Printf("Negotiated on connect: %s [Protocol %s]", client.ServerSoftwareVersion(), client.NegotiatedProtocolVersion())
-
-	serverVer, protocolVer, err := client.ServerVersion(context.Background())
+	scripthash, err := electrum.AddressToElectrumScriptHash(address)
 	if err != nil {
 		log.Fatal(err)
 	}
-	log.Printf("Server version: %s [Protocol %s]", serverVer, protocolVer)
+	sub, notifs := client.SubscribeScripthash()
+	if err := sub.Add(ctx, scripthash, address); err != nil {
+		log.Fatal(err)
+	}
 
-	go func() {
-		for {
-			if err := client.Ping(context.Background()); err != nil {
-				log.Fatal(err)
+	// Servers drop idle connections, so send a ping every minute.
+	ping := time.NewTicker(time.Minute)
+	defer ping.Stop()
+
+	for {
+		select {
+		case notif, ok := <-notifs:
+			if !ok {
+				// Real programs should connect and subscribe again here.
+				log.Printf("Connection lost: %v", <-client.Error)
+				return
 			}
-			time.Sleep(60 * time.Second)
+			log.Printf("New status of %s: %s", address, notif.Params[1])
+		case <-ping.C:
+			pingCtx, cancel := context.WithTimeout(context.Background(), requestTimeout)
+			if err := client.Ping(pingCtx); err != nil {
+				log.Printf("Ping failed: %v", err)
+				client.Shutdown()
+				cancel()
+				return
+			}
+			cancel()
 		}
-	}()
+	}
 }
